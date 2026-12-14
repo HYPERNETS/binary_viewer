@@ -8,12 +8,12 @@ import math
 
 import os
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from itertools import zip_longest
 
 from PyQt5 import QtWidgets, uic, QtCore, QtGui
-from PyQt5.QtCore import QDir, QTimer, QEvent
+from PyQt5.QtCore import QEvent
 from PyQt5.QtGui import QStandardItemModel, QStandardItem, QKeySequence, QClipboard
 from PyQt5.QtWidgets import QFileSystemModel, QTreeView, QShortcut, QApplication
 
@@ -26,6 +26,9 @@ matplotlib.use('QT5Agg')
 import matplotlib.pyplot as plt
 
 from spectrum import Spectrum, Radiometer
+
+
+IMAGE_CURSOR_STATUS_PREFIX = 'Cursor from image center:  '
 
 
 class MplCanvas(FigureCanvasQTAgg):
@@ -127,12 +130,6 @@ class MainWindow(QtWidgets.QMainWindow):
 		## this way the already selected sequence can be refreshed by clicking on it (e.g. when sequence is running)
 		self.filesystemTree.viewport().installEventFilter(self)
 
-		## 1 s timer for filesystem tree update (needed for network filesystems)
-		self.timer = QTimer()
-		self.timer.timeout.connect(self.refresh_fstree)
-		self.timer.setSingleShot(False)
-		self.timer.start(1000)
-
 		## series list model
 		self.seriesListModel = QStandardItemModel(self.seriesListView)
 		self.seriesListView.setModel(self.seriesListModel)
@@ -187,7 +184,9 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.on_mouse_release
 		)
 
-		## exit shortcut
+		## refresh and exit shortcuts
+		self.refreshSc = QShortcut(QKeySequence('F5'), self)
+		self.refreshSc.activated.connect(self.refresh_fstree)
 		self.quitSc = QShortcut(QKeySequence('Ctrl+Q'), self)
 		self.quitSc.activated.connect(QApplication.instance().quit)
 
@@ -210,8 +209,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 	def refresh_fstree(self):
+		# Network mounts may not deliver local filesystem change notifications.
 		self.model.setRootPath('')
 		self.model.setRootPath(self._dirpath)
+		self.updateSeriesList()
 
 
 	def on_textChanged(self):
@@ -270,6 +271,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		sel_model = self.seriesListView.selectionModel()
 
 		# clear canvas
+		self.reset_image_interaction()
 		self.canvas.fig.suptitle('') # clear title
 		self.canvas.axes.cla()  # clear canvas
 		self.canvas.axes.axis('off') # hide axes
@@ -285,15 +287,20 @@ class MainWindow(QtWidgets.QMainWindow):
 					)
 					break
 
-	def draw_camera_image(self):
-		if not hasattr(self, "current_image"):
-			return
-
-		## clear stored tilt angle
+	def reset_image_interaction(self):
+		self.dragging_line = False
+		self.line_artist = None
 		self.current_tilt_angle = None
+		self.clear_image_cursor_status()
 
-		img = self.current_image
 
+	def draw_camera_image(self, img=None):
+		if img is None:
+			if not self.canvas.axes.images:
+				return
+			img = self.canvas.axes.images[0].get_array()
+
+		self.reset_image_interaction()
 		self.canvas.axes.cla()
 		self.canvas.axes.axis('off')
 		self.canvas.axes.imshow(img)
@@ -333,11 +340,22 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.canvas.draw()
 
 
-	def on_mouse_press(self, event):
-		if event.button != 1:   # left button only
-			return
+	def camera_image_at(self, event):
+		axes = self.canvas.axes
+		if event.inaxes is not axes or not axes.images or event.xdata is None or event.ydata is None:
+			return None
 
-		if event.xdata is None or event.ydata is None:
+		image = axes.images[0]
+		x1, x2, y1, y2 = image.get_extent()
+		left, right = sorted((x1, x2))
+		bottom, top = sorted((y1, y2))
+		if image.get_visible() and left <= event.xdata <= right and bottom <= event.ydata <= top:
+			return image
+		return None
+
+
+	def on_mouse_press(self, event):
+		if event.button != 1 or self.camera_image_at(event) is None:
 			return
 
 		self.dragging_line = True
@@ -357,15 +375,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 	def on_image_mouse_move(self, event):
-		# mouse outside image
-		if event.xdata is None or event.ydata is None:
+		image = self.camera_image_at(event)
+		if image is None:
+			self.clear_image_cursor_status()
 			return
 
-		# only for camera images
-		if not hasattr(self, "current_image"):
-			return
-
-		height, width = self.current_image.shape[:2]
+		height, width = image.get_array().shape[:2]
 
 		# image centre
 		cx = width / 2.0
@@ -410,7 +425,7 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.canvas.draw_idle()
 
 		msg = (
-			f"Cursor from image center:  "
+			f"{IMAGE_CURSOR_STATUS_PREFIX}"
 			f"El = {-dx_deg:+.1f}°  "
 			f"Az = {-dy_deg:+.1f}°  "
 			f"Distance = {r_deg:.1f}°"
@@ -423,7 +438,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 	def on_axes_leave(self, event):
-		self.statusBar.clearMessage()
+		self.clear_image_cursor_status()
+
+
+	def clear_image_cursor_status(self):
+		if self.statusBar.currentMessage().startswith(IMAGE_CURSOR_STATUS_PREFIX):
+			self.statusBar.clearMessage()
 
 
 	def show_filesystem_path_menu(self, pos):
@@ -447,16 +467,16 @@ class MainWindow(QtWidgets.QMainWindow):
 		menu = QtWidgets.QMenu(view)
 		menu.addAction('Copy Full Path', lambda: self.copy_to_clipboard(path))
 		if sequence_name is not None:
-			menu.addAction('Copy Sequence Name', lambda: self.copy_to_clipboard(sequence_name, also_selection=True))
+			menu.addAction('Copy Sequence Name', lambda: self.copy_to_clipboard(sequence_name))
 		if copy_image:
 			menu.addAction('Copy Image', lambda: self.copy_image_to_clipboard(path))
 		menu.exec_(view.viewport().mapToGlobal(pos))
 		menu.deleteLater()
 
 
-	def copy_to_clipboard(self, text, also_selection=False):
+	def copy_to_clipboard(self, text):
 		self.clipboard.setText(text, mode=QClipboard.Clipboard)
-		if also_selection and self.clipboard.supportsSelection():
+		if self.clipboard.supportsSelection():
 			self.clipboard.setText(text, mode=QClipboard.Selection)
 		self.statusBar.showMessage(f'Copied "{text}" to clipboard', 3000)
 
@@ -479,6 +499,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
 	@QtCore.pyqtSlot(QtCore.QModelIndex)
 	def on_seriesList_currentChanged(self, index):
+		if not index.isValid():
+			return
+
+		self.reset_image_interaction()
 		self.selected_seq_name = self.seriesList[index.row()]
 
 		## image
@@ -505,8 +529,7 @@ class MainWindow(QtWidgets.QMainWindow):
 				self.canvas.draw()
 				self.statusBar.showMessage(f'Could not open image "{self.selected_seq_name}"', 3000)
 				return
-			self.current_image = img
-			self.draw_camera_image()
+			self.draw_camera_image(img)
 
 			## header fields
 			self.ts_val.clear()
@@ -586,6 +609,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 	def plot_spectrum(self):
+		self.reset_image_interaction()
 		self.canvas.axes.cla()  # clear canvas
 
 		## x axis 
@@ -604,7 +628,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
 		## add title to graph
 		if self.graphTitle.isChecked():
-			self.canvas.fig.suptitle(datetime.utcfromtimestamp(self.plotted_spec.header.timestamp / 1000).strftime('%Y-%m-%d %H:%M:%S'))
+			self.canvas.fig.suptitle(datetime.fromtimestamp(self.plotted_spec.header.timestamp / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))
 			self.canvas.axes.set_title(self.plotted_spec.header.spectrum_type.radiometer.name + " " + self.plotted_spec.header.spectrum_type.optics.name + ", " + str(self.plotted_spec.header.exposure_time) + "ms, {:.2f} °C".format(self.plotted_spec.header.temperature))
 		else:
 			self.canvas.fig.suptitle('')
@@ -620,7 +644,7 @@ class MainWindow(QtWidgets.QMainWindow):
 	def on_spectrumList_currentChanged(self, index):
 		## header
 		self.plotted_spec = self.spectra_list[index.row()]
-		self.ts_val.setText(datetime.utcfromtimestamp(self.plotted_spec.header.timestamp / 1000).strftime('%Y-%m-%d %H:%M:%S'))
+		self.ts_val.setText(datetime.fromtimestamp(self.plotted_spec.header.timestamp / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))
 		self.rad_val.setText(self.plotted_spec.header.spectrum_type.radiometer.name)
 		self.entrance_val.setText(self.plotted_spec.header.spectrum_type.optics.name)
 		self.it_val.setText(str(self.plotted_spec.header.exposure_time))
@@ -633,11 +657,16 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.y_val.setText("{:.2f} ±{:.2f}".format(y, self.plotted_spec.header.accel_stats.std_y * 19.6 / 32768.0))
 		self.z_val.setText("{:.2f} ±{:.2f}".format(z, self.plotted_spec.header.accel_stats.std_z * 19.6 / 32768.0))
 
-		## calculate VNA
-		g = math.sqrt(x*x + y*y + z*z)
-		vna = math.degrees(math.acos(x / g))
-		self.vna_val.setText("{:.1f}°".format(vna))
-		self.vza_val.setText("{:.1f}°".format(180-vna))
+		# +X points toward nadir. The YZ projection gives the transverse magnitude.
+		transverse = math.hypot(y, z)
+		if x == 0 and transverse == 0:
+			self.vna_val.clear()
+			self.vza_val.clear()
+		else:
+			vna = math.degrees(math.atan2(transverse, x))
+			vza = math.degrees(math.atan2(transverse, -x))
+			self.vna_val.setText(f"{vna:.1f}°")
+			self.vza_val.setText(f"{vza:.1f}°")
 
 		## draw the graph
 		self.plot_spectrum()
@@ -691,7 +720,7 @@ class MainWindow(QtWidgets.QMainWindow):
 	@QtCore.pyqtSlot(int)
 	def on_graphTitle_stateChanged(self, state):
 		if self.graphTitle.isChecked():
-			self.canvas.fig.suptitle(datetime.utcfromtimestamp(self.plotted_spec.header.timestamp / 1000).strftime('%Y-%m-%d %H:%M:%S'))
+			self.canvas.fig.suptitle(datetime.fromtimestamp(self.plotted_spec.header.timestamp / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))
 			self.canvas.axes.set_title(self.plotted_spec.header.spectrum_type.radiometer.name + " " + self.plotted_spec.header.spectrum_type.optics.name + ", " + str(self.plotted_spec.header.exposure_time) + "ms, {:.2f} °C".format(self.plotted_spec.header.temperature))
 		else:
 			self.canvas.fig.suptitle('')
