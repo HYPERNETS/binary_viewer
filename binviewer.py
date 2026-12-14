@@ -146,8 +146,12 @@ class MainWindow(QtWidgets.QMainWindow):
 		sel_model = self.spectraListView.selectionModel()
 		sel_model.currentChanged.connect(self.on_spectrumList_currentChanged) # connect current changed signal
 
-		## clipboard for copying sequence name when double clicked
+		## clipboard and path context menus
 		self.clipboard = QApplication.clipboard()
+		self.filesystemTree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+		self.filesystemTree.customContextMenuRequested.connect(self.show_filesystem_path_menu)
+		self.seriesListView.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+		self.seriesListView.customContextMenuRequested.connect(self.show_series_path_menu)
 
 		## graph area
 		self.canvas = MplCanvas(self, width=5, height=4, dpi=100)
@@ -192,10 +196,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
 	## filesystem tree viewport event filter
 	def eventFilter(self, obj, event):
-		if event.type() == QEvent.MouseButtonPress:  # Catch the mouse button press event
+		if event.type() == QEvent.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
 			index = self.filesystemTree.indexAt(event.pos())
-			proxyIndexItem = self.proxy_model.index(index.row(), 0, index.parent())
-			indexItem = self.proxy_model.mapToSource(proxyIndexItem)
 			sel_model = self.filesystemTree.selectionModel()
 
 			## refresh if already selected, otherwise the refresh will be handled on selectionChanged event
@@ -424,22 +426,50 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.statusBar.clearMessage()
 
 
-	@QtCore.pyqtSlot(QtCore.QModelIndex)
-	def on_filesystemTree_doubleClicked(self, index):
-		proxyIndexItem = self.proxy_model.index(index.row(), 0, index.parent())
-		indexItem = self.proxy_model.mapToSource(proxyIndexItem)
+	def show_filesystem_path_menu(self, pos):
+		index = self.filesystemTree.indexAt(pos)
+		if index.isValid():
+			source_index = self.proxy_model.mapToSource(index)
+			path = self.model.filePath(source_index)
+			name = self.model.fileName(source_index)
+			self.show_copy_menu(self.filesystemTree, pos, path, sequence_name=name)
 
-		self.selected_seq_filename = self.model.fileName(indexItem)
 
-		## use selection clipboard if available (X11, paste with middle mouse button)
-		if self.clipboard.supportsSelection() == True:
-			self.clipboard.clear(mode=QClipboard.Selection)
-			self.clipboard.setText(self.selected_seq_filename, mode=QClipboard.Selection)
-		else:
-			self.clipboard.clear(mode=QClipboard.Clipboard)
-			self.clipboard.setText(self.selected_seq_filename, mode=QClipboard.Clipboard)
+	def show_series_path_menu(self, pos):
+		index = self.seriesListView.indexAt(pos)
+		if index.isValid():
+			path = os.path.join(self.spectra_path, index.data(QtCore.Qt.DisplayRole))
+			self.show_copy_menu(self.seriesListView, pos, path, copy_image=path.lower().endswith('.jpg'))
 
-		self.statusBar.showMessage('Copied \''+self.selected_seq_filename+'\' to clipboard')
+
+	def show_copy_menu(self, view, pos, path, sequence_name=None, copy_image=False):
+		path = os.path.abspath(path)
+		menu = QtWidgets.QMenu(view)
+		menu.addAction('Copy Full Path', lambda: self.copy_to_clipboard(path))
+		if sequence_name is not None:
+			menu.addAction('Copy Sequence Name', lambda: self.copy_to_clipboard(sequence_name, also_selection=True))
+		if copy_image:
+			menu.addAction('Copy Image', lambda: self.copy_image_to_clipboard(path))
+		menu.exec_(view.viewport().mapToGlobal(pos))
+		menu.deleteLater()
+
+
+	def copy_to_clipboard(self, text, also_selection=False):
+		self.clipboard.setText(text, mode=QClipboard.Clipboard)
+		if also_selection and self.clipboard.supportsSelection():
+			self.clipboard.setText(text, mode=QClipboard.Selection)
+		self.statusBar.showMessage(f'Copied "{text}" to clipboard', 3000)
+
+
+	def copy_image_to_clipboard(self, path):
+		image = QtGui.QImage(path)
+		name = os.path.basename(path)
+		if image.isNull():
+			self.statusBar.showMessage(f'Could not copy image "{name}"', 3000)
+			return
+
+		self.clipboard.setImage(image, mode=QClipboard.Clipboard)
+		self.statusBar.showMessage(f'Copied image "{name}" to clipboard', 3000)
 
 
 	@QtCore.pyqtSlot(QtCore.QModelIndex)
@@ -452,7 +482,7 @@ class MainWindow(QtWidgets.QMainWindow):
 		self.selected_seq_name = self.seriesList[index.row()]
 
 		## image
-		if self.selected_seq_name.find("jpg") != -1:
+		if self.selected_seq_name.lower().endswith('.jpg'):
 			self.spectraListModel.clear() # clear list of spectra
 			self.canvas.fig.suptitle('') # clear title
 			self.canvas.axes.cla()  # clear canvas
@@ -465,13 +495,16 @@ class MainWindow(QtWidgets.QMainWindow):
 			self.graphSaveButton.setEnabled(False) # disable graph save button
 			self.specSaveButton.setEnabled(False) # disable spec save button
 
-			if os.stat(os.path.join(self.spectra_path, self.selected_seq_name)).st_size == 0:
-				self.canvas.draw() # draw the empty canvas
-				return ## zero size
-
-			img = matplotlib.image.imread(
-			    os.path.join(self.spectra_path, self.selected_seq_name)
-			)
+			path = os.path.join(self.spectra_path, self.selected_seq_name)
+			try:
+				if os.stat(path).st_size == 0:
+					self.canvas.draw() # draw the empty canvas
+					return
+				img = matplotlib.image.imread(path)
+			except (OSError, ValueError):
+				self.canvas.draw()
+				self.statusBar.showMessage(f'Could not open image "{self.selected_seq_name}"', 3000)
+				return
 			self.current_image = img
 			self.draw_camera_image()
 
